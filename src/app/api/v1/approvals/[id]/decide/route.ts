@@ -2,16 +2,13 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { eq } from "drizzle-orm";
 import { db } from "@/db/index";
-import { pendingApprovals } from "@/db/schema";
+import { pendingApprovals, policies, auditLogs } from "@/db/schema";
 import { pushChangesAtomically, getRepo, getOctokit } from "@/lib/github";
 import { type ChangedFile } from "@/lib/guard";
 
 const DecideQuerySchema = z.object({
   action: z.enum(["approve", "reject"]),
 });
-
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
 
 function htmlPage(title: string, body: string, status = 200): Response {
   const html = `<!DOCTYPE html>
@@ -71,6 +68,16 @@ export async function GET(
     );
   }
 
+  // Get the associated policy for user-specific config
+  const [policy] = await db
+    .select()
+    .from(policies)
+    .where(eq(policies.id, row.policyId));
+
+  if (!policy) {
+    return htmlPage("Error", "<h1 style='color:red;'>❌ Policy not found.</h1>", 500);
+  }
+
   const changes = row.changesJson as unknown as ChangedFile[];
   const { owner: repoOwner, repo: repoName } = getRepo();
   const octokit = getOctokit();
@@ -91,6 +98,13 @@ export async function GET(
       .set({ status: "approved" })
       .where(eq(pendingApprovals.id, id));
 
+    await db.insert(auditLogs).values({
+      policyId: policy.id,
+      branch: row.branch,
+      decision: "ALLOW",
+      reason: "Approved via human-in-the-loop",
+    });
+
     return htmlPage(
       "Approved and Pushed to GitHub!",
       `
@@ -104,6 +118,13 @@ export async function GET(
 
   // reject — discard the pending changes
   await db.delete(pendingApprovals).where(eq(pendingApprovals.id, id));
+
+  await db.insert(auditLogs).values({
+    policyId: policy.id,
+    branch: row.branch,
+    decision: "BLOCK",
+    reason: "Rejected via human-in-the-loop",
+  });
 
   return htmlPage(
     "Blocked!",

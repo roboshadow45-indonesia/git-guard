@@ -33,7 +33,5 @@ export async function GET(
     commitMessage: row.commitMessage,
     status: row.status,
     createdAt: row.createdAt,
-    commitSha: null, // populated after approval completes
-    commitUrl: null,
   });
 }

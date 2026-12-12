@@ -1,1 +1,13 @@
-We are building GitGuard, a security guard proxy between AI coding agents and GitHub. Keep code modular in src/lib and src/app/api. Always use TypeScript, never write custom cryptography, and keep responses clean JSON.
+We are building GitGuard, a multi-user security guard proxy between AI coding agents and GitHub.
+
+Stack: Next.js 15 (App Router, TypeScript, Tailwind CSS), Drizzle ORM with Neon Postgres (DATABASE_URL), Better Auth (GitHub OAuth), Telegram Bot API for approvals, Polar.sh / Lemon Squeezy for billing, Octokit for GitHub pushes.
+
+Rules:
+- Keep code modular in src/lib and src/app/api.
+- Always use TypeScript.
+- Never write custom cryptography; use Node native crypto (AES-256-GCM) via Better Auth patterns.
+- API authentication: look up users by gg_live_... API key in Authorization header; never hardcode secrets in .env.
+- Encrypt GitHub OAuth tokens at rest; never expose them to AI agents.
+- Keep responses clean JSON for API routes; HTML for approval webhook pages.
+- Drizzle schema lives in src/db/schema.ts; migration via `npm run db:push`.
+- Protected routes (/dashboard) require a valid Better Auth session.

@@ -3,10 +3,8 @@ import { z } from "zod";
 import { inspectChanges, type ChangedFile, type GuardRules } from "@/lib/guard";
 import { pushChangesAtomically, getRepo, getOctokit } from "@/lib/github";
 import { db } from "@/db/index";
-import { pendingApprovals } from "@/db/schema";
-
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
+import { pendingApprovals, policies, auditLogs } from "@/db/schema";
+import { eq } from "drizzle-orm";
 
 const PushRequestSchema = z.object({
   branch: z.string().min(1, "branch is required"),
@@ -18,41 +16,12 @@ const PushRequestSchema = z.object({
       action: z.enum(["create", "update", "delete"]),
     }),
   ),
-  // Optional override for multi-repo setups. Falls back to GITHUB_REPO env.
   owner: z.string().optional(),
   repo: z.string().optional(),
 });
 
-function getRules(): GuardRules {
-  return {
-    blockSecrets: process.env.BLOCK_SECRETS !== "false",
-    protectedPaths: (process.env.PROTECTED_PATHS ?? "payments/,src/auth/,.env")
-      .split(",")
-      .map((p) => p.trim())
-      .filter(Boolean),
-    requireApprovalOnMain: process.env.REQUIRE_APPROVAL_ON_MAIN !== "false",
-  };
-}
-
-function requireApiKey(headers: Headers): void {
-  const expected = process.env.GUARD_API_KEY;
-  if (!expected) {
-    // MVP local dev: no key configured, allow through.
-    return;
-  }
-  const auth = headers.get("authorization");
-  if (!auth || !auth.startsWith("Bearer ")) {
-    throw new Error("Missing or invalid Authorization header. Use: Bearer <GUARD_API_KEY>");
-  }
-  const provided = auth.slice("Bearer ".length).trim();
-  if (provided !== expected) {
-    throw new Error("Invalid API key");
-  }
-}
-
-async function sendTelegramMessage(text: string): Promise<void> {
+async function sendTelegramMessage(text: string, chatId: string | null): Promise<void> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
-  const chatId = process.env.TELEGRAM_CHAT_ID;
   if (!token || !chatId) {
     console.warn("Telegram bot token or chat id is not configured; skipping notification");
     return;
@@ -69,18 +38,57 @@ async function sendTelegramMessage(text: string): Promise<void> {
       }),
     });
   } catch (error) {
-    // Telegram must never fail the approval flow. Log and continue.
     console.warn("Telegram notification failed:", error);
   }
 }
 
+async function logAudit(policyId: number, branch: string, decision: "ALLOW" | "BLOCK" | "NEEDS_APPROVAL", reason: string) {
+  await db.insert(auditLogs).values({
+    policyId,
+    branch,
+    decision: decision as "ALLOW" | "BLOCK" | "NEEDS_APPROVAL",
+    reason,
+  });
+}
+
 export async function POST(req: Request): Promise<Response> {
   try {
-    requireApiKey(req.headers);
+    // Look up user by gg_live_... API key from Authorization header
+    const authHeader = req.headers.get("authorization");
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return NextResponse.json(
+        { error: "Missing Authorization header. Use: Bearer <gg_live_...>" },
+        { status: 401 },
+      );
+    }
+
+    const apiKey = authHeader.slice("Bearer ".length).trim();
+    if (!apiKey.startsWith("gg_live_")) {
+      return NextResponse.json(
+        { error: "Invalid API key format. Expected gg_live_..." },
+        { status: 401 },
+      );
+    }
+
+    const [policy] = await db
+      .select()
+      .from(policies)
+      .where(eq(policies.apiKey, apiKey));
+
+    if (!policy) {
+      return NextResponse.json({ error: "Invalid API key" }, { status: 401 });
+    }
+
+    const rules: GuardRules = {
+      blockSecrets: policy.blockSecrets,
+      protectedPaths: policy.protectedPaths,
+      requireApprovalOnMain: policy.requireApprovalOnMain,
+    };
 
     const body = await req.json();
     const parsed = PushRequestSchema.safeParse(body);
     if (!parsed.success) {
+      await logAudit(policy.id, "unknown", "BLOCK", "Invalid request body");
       return NextResponse.json(
         { error: "Invalid request body", issues: parsed.error.flatten() },
         { status: 400 },
@@ -88,13 +96,13 @@ export async function POST(req: Request): Promise<Response> {
     }
 
     const { branch, commitMessage, changes, owner, repo } = parsed.data;
-    const rules = getRules();
 
     // 1. Run the guard engine.
     const decision = inspectChanges(branch, changes as ChangedFile[], rules);
 
     // 2. BLOCK — stop immediately and report the secret found.
     if (decision.decision === "BLOCK") {
+      await logAudit(policy.id, branch, "BLOCK", decision.reason);
       return NextResponse.json(
         {
           error: "Push blocked by GitGuard",
@@ -110,6 +118,7 @@ export async function POST(req: Request): Promise<Response> {
       const [inserted] = await db
         .insert(pendingApprovals)
         .values({
+          policyId: policy.id,
           branch,
           commitMessage,
           changesJson: changes,
@@ -138,8 +147,9 @@ export async function POST(req: Request): Promise<Response> {
         `<a href="${approveUrl}">✅ Approve</a> | <a href="${rejectUrl}">❌ Reject</a>`,
       ].join("\n");
 
-      // Telegram must never fail the approval flow.
-      await sendTelegramMessage(text);
+      await sendTelegramMessage(text, policy.telegramChatId);
+
+      await logAudit(policy.id, branch, "NEEDS_APPROVAL", decision.reason);
 
       return NextResponse.json(
         {
@@ -165,6 +175,8 @@ export async function POST(req: Request): Promise<Response> {
       commitMessage,
       changes: changes as ChangedFile[],
     });
+
+    await logAudit(policy.id, branch, "ALLOW", "Change is allowed.");
 
     return NextResponse.json(
       {

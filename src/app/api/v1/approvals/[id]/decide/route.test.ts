@@ -7,6 +7,11 @@ vi.mock("@/db/index", () => ({
         where: vi.fn(),
       })),
     })),
+    insert: vi.fn(() => ({
+      values: vi.fn(() => ({
+        returning: vi.fn(),
+      })),
+    })),
     update: vi.fn(() => ({
       set: vi.fn(() => ({
         where: vi.fn(),
@@ -73,6 +78,18 @@ describe("GET /api/v1/approvals/[id]/decide", () => {
     // Re-establish mock implementations after resetAllMocks wipes them
     vi.mocked(getRepo).mockReturnValue({ owner: "test-owner", repo: "test-repo" });
     vi.mocked(getOctokit).mockReturnValue({});
+
+    // Set up default insert mock chain for auditLogs
+    const insertMock = vi.fn().mockReturnThis();
+    const valuesMock = vi.fn().mockReturnThis();
+    const returningMock = vi.fn().mockResolvedValue(undefined);
+    mockedDb.insert.mockReturnValue({
+      values: valuesMock,
+    });
+    valuesMock.mockReturnValue({
+      returning: returningMock,
+    });
+
     delete process.env.GITHUB_TOKEN;
     delete process.env.GITHUB_REPO;
   });
