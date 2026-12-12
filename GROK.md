@@ -1,0 +1,1 @@
+We are building GitGuard, a security guard proxy between AI coding agents and GitHub. Keep code modular in src/lib and src/app/api. Always use TypeScript, never write custom cryptography, and keep responses clean JSON.
